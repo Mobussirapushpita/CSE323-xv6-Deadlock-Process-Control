@@ -91,6 +91,15 @@ struct proc {
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
+  int child_count;      // number of children created by this parent
+  int child_limit;      // max children this process may create
+
+  // Feature 1: Deadlock warning tracker
+  uint64 start_time;          // process creation time
+  uint64 wait_start_time;     // time when process started waiting
+  int is_waiting;             // 1 if process is waiting
+  char wait_resource[16];     // resource name
+  int deadlock_warned;        // avoid repeated warnings
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process

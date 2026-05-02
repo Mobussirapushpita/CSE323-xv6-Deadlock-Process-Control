@@ -5,6 +5,8 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#define SYSTEM_PROC_LIMIT 16
+#define DEFAULT_CHILD_LIMIT 5
 
 struct cpu cpus[NCPU];
 
@@ -125,6 +127,13 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  // Feature 1: initialize process lifetime and waiting information
+  p->start_time = ticks;
+  p->wait_start_time = 0;
+  p->is_waiting = 0;
+  p->wait_resource[0] = '\0';
+  p->deadlock_warned = 0;
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -145,6 +154,9 @@ found:
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
+
+  p->child_count = 0;
+  p->child_limit = DEFAULT_CHILD_LIMIT;
 
   return p;
 }
@@ -169,6 +181,13 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+
+  // Feature 1: reset deadlock tracker fields
+  p->start_time = 0;
+  p->wait_start_time = 0;
+  p->is_waiting = 0;
+  p->wait_resource[0] = '\0';
+  p->deadlock_warned = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -254,6 +273,22 @@ growproc(int n)
   return 0;
 }
 
+int
+active_process_count(void)
+{
+  struct proc *p;
+  int count = 0;
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED)
+      count++;
+    release(&p->lock);
+  }
+
+  return count;
+}
+
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
@@ -262,6 +297,16 @@ kfork(void)
   int i, pid;
   struct proc *np;
   struct proc *p = myproc();
+
+  if(active_process_count() >= SYSTEM_PROC_LIMIT){
+    printf("fork failed: system-wide process limit reached\n");
+    return -1;
+  }
+
+  if(p->child_count >= p->child_limit){
+    printf("fork failed: parent process limit exceeded\n");
+    return -1;
+  }
 
   // Allocate process.
   if((np = allocproc()) == 0){
@@ -296,8 +341,8 @@ kfork(void)
 
   acquire(&wait_lock);
   np->parent = p;
+  p->child_count++;
   release(&wait_lock);
-
   acquire(&np->lock);
   np->state = RUNNABLE;
   release(&np->lock);
@@ -385,7 +430,7 @@ kwait(uint64 addr)
         acquire(&pp->lock);
 
         havekids = 1;
-        if(pp->state == ZOMBIE){
+          if(pp->state == ZOMBIE){
           // Found one.
           pid = pp->pid;
           if(addr != 0 && copyout(p->pagetable, addr, (char *)&pp->xstate,
@@ -394,6 +439,10 @@ kwait(uint64 addr)
             release(&wait_lock);
             return -1;
           }
+
+          if(p->child_count > 0)
+            p->child_count--;
+
           freeproc(pp);
           release(&pp->lock);
           release(&wait_lock);
@@ -657,6 +706,63 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
     memmove(dst, (char*)src, len);
     return 0;
   }
+}
+
+// Feature 1: Display process lifetime and possible deadlock warning information
+void
+deadlockinfo(void)
+{
+  struct proc *p;
+  uint64 lifetime;
+  uint64 waittime;
+  int found_warning = 0;
+
+  printf("\nPID\tLifetime\tWaiting\tWait_Time\tResource\tAlert\n");
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+
+    if(p->state != UNUSED){
+      lifetime = ticks - p->start_time;
+
+      if(p->is_waiting){
+        waittime = ticks - p->wait_start_time;
+
+        if(waittime >= 50){
+          printf("%d\t%d ticks\tYes\t%d ticks\t%s\t\tPOSSIBLE DEADLOCK\n",
+                 p->pid, (int)lifetime, (int)waittime, p->wait_resource);
+          found_warning = 1;
+        } else {
+          printf("%d\t%d ticks\tYes\t%d ticks\t%s\t\t-\n",
+                 p->pid, (int)lifetime, (int)waittime, p->wait_resource);
+        }
+      } else {
+        printf("%d\t%d ticks\tNo\t0 ticks\t\t-\t\t-\n",
+               p->pid, (int)lifetime);
+      }
+    }
+
+    release(&p->lock);
+  }
+
+  if(found_warning){
+    for(p = proc; p < &proc[NPROC]; p++){
+      acquire(&p->lock);
+
+      if(p->state != UNUSED && p->is_waiting){
+        waittime = ticks - p->wait_start_time;
+
+        if(waittime >= 50){
+          printf("\nWarning: Process %d has been waiting too long for %s possible deadlock detected.\n",
+                 p->pid, p->wait_resource);
+        }
+      }
+
+      release(&p->lock);
+    }
+  }
+
+  printf("\n");
 }
 
 // Print a process listing to console.  For debugging.

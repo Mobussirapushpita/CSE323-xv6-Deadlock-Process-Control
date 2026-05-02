@@ -8,6 +8,59 @@
 #include "vm.h"
 
 uint64
+sys_deadlockinfo(void)
+{
+  deadlockinfo();
+  return 0;
+}
+
+uint64
+sys_fakewaitlocka(void)
+{
+  int duration;
+  uint start_ticks;
+  struct proc *p = myproc();
+
+  argint(0, &duration);
+
+  acquire(&tickslock);
+  start_ticks = ticks;
+  release(&tickslock);
+
+  acquire(&p->lock);
+  p->is_waiting = 1;
+  p->wait_start_time = ticks;
+  p->deadlock_warned = 0;
+
+  p->wait_resource[0] = 'L';
+  p->wait_resource[1] = 'o';
+  p->wait_resource[2] = 'c';
+  p->wait_resource[3] = 'k';
+  p->wait_resource[4] = ' ';
+  p->wait_resource[5] = 'A';
+  p->wait_resource[6] = '\0';
+  release(&p->lock);
+
+  while(1){
+    acquire(&tickslock);
+    if(ticks - start_ticks >= duration){
+      release(&tickslock);
+      break;
+    }
+    sleep(&ticks, &tickslock);
+    release(&tickslock);
+  }
+
+  acquire(&p->lock);
+  p->is_waiting = 0;
+  p->wait_start_time = 0;
+  p->wait_resource[0] = '\0';
+  release(&p->lock);
+
+  return 0;
+}
+
+uint64
 sys_exit(void)
 {
   int n;
